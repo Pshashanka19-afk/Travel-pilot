@@ -31,8 +31,8 @@ TravelPilot is an interactive, authenticated **AI Tourist Guide** web applicatio
 ### Step 1: Clone the Repository
 
 ```bash
-git clone https://github.com/shashanka-17/TravelPilot.git
-cd TravelPilot
+git clone https://github.com/shashanka-17/Travel-pilot.git
+cd Travel-pilot
 ```
 
 ---
