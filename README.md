@@ -1,6 +1,6 @@
 # TravelPilot — Personal AI Tourist Guide & MCP Server
 
-TravelPilot is an interactive, authenticated **AI Tourist Guide** web application and **Model Context Protocol (MCP) Server** powered by **FastAPI**, **MongoDB Atlas**, **Three.js**, and live zero-key open travel APIs (**OpenStreetMap**, **Wikipedia**, **Open-Meteo**, and **Open ER-API / Frankfurter** live FX).
+TravelPilot is an interactive, authenticated **AI Tourist Guide** web application and **Model Context Protocol (MCP) Server** powered by **FastAPI**, **MongoDB    Atlas**, **Three.js**, and live zero-key open travel APIs (**OpenStreetMap**, **Wikipedia**, **Open-Meteo**, and **Open ER-API / Frankfurter** live FX).
 
 ---
 
