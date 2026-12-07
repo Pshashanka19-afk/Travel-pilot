@@ -19,6 +19,16 @@
     KRW: "₩",
   };
 
+  const QUICK_PLACE_SUGGESTIONS = [
+    { aliases: ["begur"], short_name: "Begur", display_name: "Begur, Bengaluru, Karnataka, India", subtitle: "Bengaluru, Karnataka, India", place_type: "Neighborhood" },
+    { aliases: ["bengaluru", "bangalore"], short_name: "Bengaluru", display_name: "Bengaluru, Karnataka, India", subtitle: "Karnataka, India", place_type: "City" },
+    { aliases: ["belur", "beluru"], short_name: "Belur", display_name: "Belur (Beluru), Karnataka, India", subtitle: "Karnataka, India", place_type: "Town" },
+    { aliases: ["belgaum", "belagavi"], short_name: "Belagavi", display_name: "Belagavi (Belgaum), Karnataka, India", subtitle: "Karnataka, India", place_type: "City" },
+    { aliases: ["bellary", "ballari"], short_name: "Ballari", display_name: "Ballari (Bellary), Karnataka, India", subtitle: "Karnataka, India", place_type: "City" },
+    { aliases: ["berhampur"], short_name: "Berhampur", display_name: "Berhampur, Odisha, India", subtitle: "Odisha, India", place_type: "City" },
+    { aliases: ["betul"], short_name: "Betul", display_name: "Betul, Madhya Pradesh, India", subtitle: "Madhya Pradesh, India", place_type: "City" },
+  ];
+
   const state = {
     user: null,
     gender: "neutral",
@@ -232,13 +242,23 @@
         destination: state.activeGuide?.trip?.destination || state.placeQuery || null,
         trip: state.activeGuide?.trip || null,
         trip_draft: state.voiceTripDraft || {},
+        active_guide: state.activeGuide ? {
+          destination: state.activeGuide.resolved_destination || state.activeGuide.short_destination || null,
+          day_plan: (state.activeGuide.days_guide || []).slice(0, 7).map((day) => ({
+            day: day.day_number,
+            headline: day.headline,
+            stops: (day.stops || []).slice(0, 5).map((stop) => stop.title),
+          })),
+          hotel_options: (state.activeGuide.hotels || []).slice(0, 4).map((hotel) => hotel.name),
+          weather: (state.activeGuide.weather?.days || []).slice(0, 3).map((day) => day.weather_summary),
+        } : null,
         fare_search: {
           origin: $("fare-origin")?.value || null,
           destination: $("fare-destination")?.value || null,
           travel_date: $("fare-date")?.value || null,
           mode: $("fare-mode")?.value || null,
         },
-        recent_conversation: state.voiceConversation.slice(-10),
+        recent_conversation: state.voiceConversation.slice(-4),
       });
       const intent = result.intent || {};
       const reply = String(intent.reply || "I heard you. Tell me a little more so I can help.");
@@ -335,7 +355,8 @@
         return;
       }
       if (intent.action === "guide_chat" && state.activeGuide) {
-        await sendChatMessage(trimmed);
+        appendChatMessage("user", trimmed);
+        appendChatMessage("guide", reply);
         return;
       }
       speakGuideReply(reply);
@@ -1428,40 +1449,70 @@
       }
     }
 
+    function quickPlaceMatches(query) {
+      const normalized = query.trim().toLocaleLowerCase();
+      return QUICK_PLACE_SUGGESTIONS.filter((place) =>
+        place.aliases.some((alias) => alias.startsWith(normalized))
+      );
+    }
+
+    function renderPlaceSuggestions(items, heading) {
+      if (!suggestBox) return;
+      suggestBox._items = items;
+      suggestBox.innerHTML = `
+        <div class="suggest-head">${escapeHtml(heading)}</div>
+        ${items.map((place, idx) => `
+          <button class="suggest-item" type="button" data-idx="${idx}">
+            <div>
+              <strong>${escapeHtml(place.short_name)}</strong>
+              <span>${escapeHtml(place.subtitle || place.display_name)}</span>
+            </div>
+            <span class="suggest-type">${escapeHtml(place.place_type || "Place")}</span>
+          </button>`).join("")}
+      `;
+      suggestBox.classList.add("is-open");
+    }
+
     async function fetchPlaceSuggestions(rawVal) {
       const q = (rawVal || "").trim();
+      const seq = ++lastSuggestSeq;
       if (q.length < 2 || q.length > 90) {
         hidePlaceSuggestions();
         return;
       }
-      const seq = ++lastSuggestSeq;
+      const quickMatches = quickPlaceMatches(q);
+      if (quickMatches.length) renderPlaceSuggestions(quickMatches, "Quick matches · India");
+      else if (suggestBox) {
+        suggestBox._items = [];
+        suggestBox.innerHTML = `<div class="suggest-head">Searching city and region matches…</div>`;
+        suggestBox.classList.add("is-open");
+      }
       try {
         const res = await API.suggestPlaces(q, 6);
         if (seq !== lastSuggestSeq) return;
-        const items = res.suggestions || [];
-        if (!items.length || !suggestBox) {
-          hidePlaceSuggestions();
-          return;
+        const liveMatches = res.suggestions || [];
+        const seen = new Set(quickMatches.map((place) => place.display_name.toLocaleLowerCase()));
+        const merged = [...quickMatches];
+        for (const place of liveMatches) {
+          const key = String(place.display_name || "").toLocaleLowerCase();
+          if (key && !seen.has(key)) {
+            seen.add(key);
+            merged.push(place);
+          }
         }
-        suggestBox._items = items;
-        suggestBox.innerHTML = `
-          <div class="suggest-head">Which exact place did you mean? Pick one for precise weather & spots:</div>
-          ${items
-            .map(
-              (s, idx) => `
-            <button class="suggest-item" type="button" data-idx="${idx}">
-              <div>
-                <strong>${escapeHtml(s.short_name)}</strong>
-                <span>${escapeHtml(s.subtitle || s.display_name)}</span>
-              </div>
-              <span class="suggest-type">${escapeHtml(s.place_type || "Place")}</span>
-            </button>`
-            )
-            .join("")}
-        `;
-        suggestBox.classList.add("is-open");
+        if (merged.length) renderPlaceSuggestions(merged.slice(0, 8), "Choose the city or region you mean");
+        else if (suggestBox) {
+          suggestBox._items = [];
+          suggestBox.innerHTML = `<div class="suggest-head">No matches yet. Try a longer city or region name.</div>`;
+          suggestBox.classList.add("is-open");
+        }
       } catch (_err) {
-        hidePlaceSuggestions();
+        if (seq !== lastSuggestSeq) return;
+        if (!quickMatches.length && suggestBox) {
+          suggestBox._items = [];
+          suggestBox.innerHTML = `<div class="suggest-head">Live place search is unavailable. Keep typing the full destination.</div>`;
+          suggestBox.classList.add("is-open");
+        }
       }
     }
 
@@ -1470,6 +1521,7 @@
       if (!itemBtn || !suggestBox._items) return;
       const picked = suggestBox._items[Number(itemBtn.dataset.idx)];
       if (!picked) return;
+      lastSuggestSeq += 1;
       state.selectedGeo = picked;
       state.placeQuery = picked.display_name;
       if (placeInput) {

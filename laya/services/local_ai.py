@@ -49,8 +49,12 @@ async def interpret_voice_command(message: str, context: dict[str, Any] | None =
         "today": (context or {}).get("today") or date.today().isoformat(),
     }
     system = (
-        "You are Laya's voice travel assistant. Understand the user's latest utterance in context. "
-        "Return one JSON object matching the supplied schema. Choose plan_trip when the user is planning or "
+        "You are Laya's voice travel assistant. Understand the latest utterance using the recent turns only to resolve references. "
+        "Return one JSON object matching the supplied schema. The reply field is spoken aloud: answer the user's actual question "
+        "directly in one concise, natural sentence, or ask only for the next missing detail. Never invent a search result, "
+        "price, opening time, reservation, or completed action. Use guide_chat for general questions about the trip context. "
+        "Use the appropriate search action for current weather, transport fares, hotels, restaurants, attractions, or shopping. "
+        "Choose plan_trip when the user is planning or "
         "changing a trip; ask a concise follow-up in reply and set missing values to null. For a new trip, capture "
         "both the number of travelers and who they are (solo, partner, family, friends, colleagues, or another group); "
         "do not assume either value. For fare searches, "
@@ -71,8 +75,9 @@ async def interpret_voice_command(message: str, context: dict[str, Any] | None =
                 json={
                     "model": model,
                     "stream": False,
+                    "think": False,
                     "format": VOICE_INTENT_SCHEMA,
-                    "options": {"temperature": 0.1},
+                    "options": {"temperature": 0.1, "num_predict": 256},
                     "messages": [
                         {"role": "system", "content": system},
                         {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
