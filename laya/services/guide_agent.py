@@ -1011,8 +1011,14 @@ async def chat_with_guide_service(
         w in lower
         for w in ("place", "visit", "see", "do", "attraction", "spot", "hidden gem", "guide", "day ", "itinerary", "tour", "explore")
     ) or bool(parsed["categories"])
+    greeting_text = " ".join(re.sub(r"[^a-z]+", " ", lower).split())
     is_greeting = bool(
-        re.search(r"\b(hi|hello|hey|yoo|yo|howdy|sup|discuss|chat|talk)\b", lower)
+        re.fullmatch(
+            r"(?:h+i+|he+y+|h+e+l+l+o+|y+o+|h+o+w+d+y+|s+u+p+|"
+            r"good morning|good afternoon|good evening|namaste|vanakkam|"
+            r"what s up|whats up|how are you)(?:\s+(?:there|laya|guide|assistant|friend|[a-z]{2,20}|(?:lets|let s|let us)\s+(?:chat|talk|discuss)))?",
+            greeting_text,
+        )
     ) and not (wants_food or wants_hotels or wants_weather or wants_places or wants_rebuild)
     is_thanks = any(w in lower for w in ("thank", "thanks", "thx", "appreciate", "awesome", "love it", "amazing"))
     is_nervous = any(w in lower for w in ("nervous", "worried", "confused", "scared", "first time", "solo", "overwhelmed", "help me"))
