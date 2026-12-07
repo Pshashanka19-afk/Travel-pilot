@@ -64,6 +64,11 @@
       .replaceAll("'", "&#39;");
   }
 
+  function isStandaloneGreeting(message) {
+    const normalized = String(message || "").toLocaleLowerCase().replace(/[^a-z]+/g, " ").trim().replace(/\s+/g, " ");
+    return /^(?:h+i+|he+y+|h+e+l+l+o+|y+o+|h+o+w+d+y+|s+u+p+|good morning|good afternoon|good evening|namaste|vanakkam|what s up|whats up|how are you)(?:\s+(?:there|laya|guide|assistant|friend|[a-z]{2,20}))?$/.test(normalized);
+  }
+
   function formatGuideMarkdown(text) {
     const escaped = escapeHtml(text || "");
     return escaped
@@ -226,6 +231,17 @@
       stopVoiceSession();
       state.voiceEnabled = true;
       speakGuideReply("Okay, conversation paused. Tap the mic when you need me.");
+      return;
+    }
+    if (isStandaloneGreeting(trimmed)) {
+      const firstName = state.user?.name?.trim().split(/\s+/)[0];
+      const destination = state.activeGuide?.short_destination || state.activeGuide?.trip?.destination;
+      const nameGreeting = firstName ? `Hi ${firstName}!` : "Hi!";
+      const isWellbeingGreeting = /^how are you\b/i.test(trimmed);
+      const reply = isWellbeingGreeting
+        ? `I'm doing well, thanks for asking, ${firstName || "friend"}. How can I help${destination ? ` with your trip to ${destination}` : ""}?`
+        : `${nameGreeting} I'm here and ready to help${destination ? ` with your trip to ${destination}` : ""}. What would you like to know?`;
+      speakGuideReply(reply);
       return;
     }
     try {

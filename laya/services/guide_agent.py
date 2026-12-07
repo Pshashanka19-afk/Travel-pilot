@@ -169,6 +169,14 @@ def _extract_preferences_from_text(text: str) -> dict[str, Any]:
     }
 
 
+def _mentions_any_phrase(text: str, phrases: tuple[str, ...]) -> bool:
+    """Match whole words/phrases so terms like 'eat' do not match 'weather'."""
+    return any(
+        re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text)
+        for phrase in phrases
+    )
+
+
 def _compute_budget_breakdown(
     total_budget: float,
     days: int,
@@ -990,26 +998,29 @@ async def chat_with_guide_service(
     parsed = _extract_preferences_from_text(clean_msg)
     lower = clean_msg.lower()
 
-    wants_food = any(
-        w in lower
-        for w in ("food", "eat", "restaurant", "dining", "dinner", "lunch", "breakfast", "cafe", "coffee", "veg", "seafood", "cuisine")
+    wants_food = _mentions_any_phrase(
+        lower,
+        ("food", "eat", "eating", "restaurant", "restaurants", "dining", "dinner", "lunch", "breakfast", "cafe", "cafes", "coffee", "seafood", "cuisine"),
     ) or bool(parsed["cuisine"])
-    wants_hotels = any(
-        w in lower
-        for w in ("hotel", "stay", "resort", "hostel", "accommodation", "room", "lodge", "cheaper stay", "budget stay")
+    wants_hotels = _mentions_any_phrase(
+        lower,
+        ("hotel", "hotels", "stay", "resort", "hostel", "accommodation", "room", "lodge", "cheaper stay", "budget stay"),
     ) or bool(parsed["hotel_type"])
-    wants_weather = any(
-        w in lower
-        for w in ("weather", "rain", "temperature", "pack", "clothes", "wear", "forecast", "climate")
+    wants_weather = _mentions_any_phrase(
+        lower,
+        ("weather", "rain", "rainy", "temperature", "pack", "packing", "clothes", "wear", "forecast", "climate"),
     )
-    wants_transit = any(w in lower for w in ("local bus", "metro", "public transport", "get around", "getting around", "transit", "local train", "city bus"))
-    wants_rebuild = any(
-        w in lower
-        for w in ("rebuild", "update itinerary", "regenerate", "customize", "focus on", "skip ", "replace", "instead of", "swap", "change plan")
+    wants_transit = _mentions_any_phrase(
+        lower,
+        ("local bus", "metro", "public transport", "get around", "getting around", "transit", "local train", "city bus"),
+    )
+    wants_rebuild = _mentions_any_phrase(
+        lower,
+        ("rebuild", "update itinerary", "regenerate", "customize", "focus on", "skip", "replace", "instead of", "swap", "change plan"),
     ) or bool(switch_match) or bool(budget_match)
-    wants_places = any(
-        w in lower
-        for w in ("place", "visit", "see", "do", "attraction", "spot", "hidden gem", "guide", "day ", "itinerary", "tour", "explore")
+    wants_places = _mentions_any_phrase(
+        lower,
+        ("place", "places", "visit", "see", "what to do", "things to do", "attraction", "attractions", "spot", "spots", "hidden gem", "guide", "day", "itinerary", "tour", "explore", "exploring"),
     ) or bool(parsed["categories"])
     greeting_text = " ".join(re.sub(r"[^a-z]+", " ", lower).split())
     is_greeting = bool(
@@ -1020,10 +1031,8 @@ async def chat_with_guide_service(
             greeting_text,
         )
     ) and not (wants_food or wants_hotels or wants_weather or wants_places or wants_rebuild)
-    is_thanks = any(w in lower for w in ("thank", "thanks", "thx", "appreciate", "awesome", "love it", "amazing"))
-    is_nervous = any(w in lower for w in ("nervous", "worried", "confused", "scared", "first time", "solo", "overwhelmed", "help me"))
-    if not (wants_food or wants_hotels or wants_weather or wants_places or wants_transit or wants_rebuild or is_greeting or is_thanks or is_nervous):
-        wants_places = True
+    is_thanks = _mentions_any_phrase(lower, ("thank", "thanks", "thx", "appreciate", "awesome", "love it", "amazing"))
+    is_nervous = _mentions_any_phrase(lower, ("nervous", "worried", "confused", "scared", "first time", "solo", "overwhelmed", "help me"))
 
     days = 3
     if active_start and active_end:
@@ -1260,6 +1269,16 @@ async def chat_with_guide_service(
             f"So hyped to plan **{active_dest}** with you — let's discuss it! "
             "Are you in the mood for hidden local gems, chill beaches/parks, epic food spots, or a full budget breakdown?",
         )
+        first_name = user_name.strip().split()[0] if user_name and user_name.strip() else ""
+        short_greeting = f"Hi {first_name}!" if first_name else "Hi!"
+        reply_sections[:] = [
+            (
+                f"{short_greeting} I'm doing well, thanks for asking. "
+                f"How can I help with your trip to **{active_dest}**?"
+                if greeting_text.startswith("how are you")
+                else f"{short_greeting} How can I help with your trip to **{active_dest}**?"
+            )
+        ]
     elif reply_sections:
         intro = (
             f"{persona['chat_vibe']} " if parsed["categories"] or parsed["cuisine"] else ""
