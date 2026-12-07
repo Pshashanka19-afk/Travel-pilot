@@ -1,4 +1,4 @@
-"""Shared fixtures and an in-memory MongoDB mock for TravelPilot tests."""
+"""Shared fixtures and an in-memory MongoDB mock for Laya tests."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import pytest
 from pymongo import DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
-import travelpilot.db.connection as db_conn
+import laya.db.connection as db_conn
 
 
 class MockCursor:
@@ -113,7 +113,7 @@ class MockCollection:
 class MockDatabase:
     """Lightweight in-memory replacement for a PyMongo Database."""
 
-    def __init__(self, name: str = "travelpilot") -> None:
+    def __init__(self, name: str = "laya") -> None:
         self.name = name
         self._collections: dict[str, MockCollection] = {
             "users": MockCollection("users", unique_field="user_id"),
@@ -177,7 +177,7 @@ class MockMongoClient:
 
 @pytest.fixture
 def mock_db(monkeypatch: pytest.MonkeyPatch) -> MockDatabase:
-    """Provide an isolated MockDatabase wired into `travelpilot.db.connection`."""
+    """Provide an isolated MockDatabase wired into `laya.db.connection`."""
     db = MockDatabase()
     monkeypatch.setattr(db_conn, "_database", db)
     monkeypatch.setattr(db_conn, "_client", None)

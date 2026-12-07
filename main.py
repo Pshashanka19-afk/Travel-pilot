@@ -1,6 +1,6 @@
-"""Entry point for running the TravelPilot MCP Server."""
+"""Entry point for running the Laya MCP Server."""
 
-from travelpilot.server import mcp, run_server
+from laya.server import mcp, run_server
 
 __all__ = ["mcp", "run_server"]
 

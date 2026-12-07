@@ -1,6 +1,6 @@
-# TravelPilot — Personal AI Tourist Guide & MCP Server
+# Laya — Personal AI Tourist Guide & MCP Server
 
-TravelPilot is an interactive, authenticated **AI Tourist Guide** web application and **Model Context Protocol (MCP) Server** powered by **FastAPI**, **MongoDB    Atlas**, **Three.js**, and live zero-key open travel APIs (**OpenStreetMap**, **Wikipedia**, **Open-Meteo**, and **Open ER-API / Frankfurter** live FX).
+Laya is an interactive, authenticated **AI Tourist Guide** web application and **Model Context Protocol (MCP) Server** powered by **FastAPI**, **MongoDB Atlas**, **Three.js**, and live zero-key open travel APIs (**OpenStreetMap**, **Wikipedia**, **Open-Meteo**, and **Open ER-API / Frankfurter** live FX).
 
 ---
 
@@ -15,6 +15,7 @@ TravelPilot is an interactive, authenticated **AI Tourist Guide** web applicatio
   - Builds a day-by-day tourist guide with morning/afternoon/evening stops, stays within budget, Google Maps & Wikipedia links, and a conversational **AI Guide Chat** (up to 8,000 characters) that can customize and re-save your itinerary.
 - **Precise Live Weather**: Current conditions (`temp`, `feels like`, `humidity`, `wind`) plus daily forecast (`min/max`, `rain %`, `UV index`, `sunrise/sunset`) via Open-Meteo.
 - **13 MCP Tools**: Full MCP Server (`main.py`) for AI clients and MCP Inspector.
+- **Transport Fare Search**: Compare configured one-way flight fares and see explicit availability for flights, buses, and trains. This feature searches only; it does not book or reserve tickets.
 
 ---
 
@@ -31,8 +32,8 @@ TravelPilot is an interactive, authenticated **AI Tourist Guide** web applicatio
 ### Step 1: Clone the Repository
 
 ```bash
-git clone https://github.com/shashanka-17/Travel-pilot.git
-cd Travel-pilot
+git clone https://github.com/Pshashanka19-afk/Travel-pilot.git Laya
+cd Laya
 ```
 
 ---
@@ -59,7 +60,7 @@ pip install -r requirements.txt
 
 1. Log in to [MongoDB Atlas](https://cloud.mongodb.com/).
 2. Create or select your cluster → click **Connect** → **Drivers** → **Python**.
-3. Create a database user with read/write permissions for the `travelpilot` database.
+3. Create a database user with read/write permissions for the `laya` database.
 4. Under **Network Access**, add your current IP address (or `0.0.0.0/0` for development).
 5. Copy `.env.example` to `.env`:
 
@@ -77,7 +78,7 @@ pip install -r requirements.txt
 
    ```env
    MONGODB_URI=mongodb+srv://<username>:<password>@<cluster-url>/?retryWrites=true&w=majority
-   MONGODB_DATABASE=travelpilot
+   MONGODB_DATABASE=laya
 
    # Optional keys (OpenStreetMap, Wikipedia, Open-Meteo, and live FX work with zero API keys!)
    GOOGLE_PLACES_API_KEY=
@@ -103,7 +104,7 @@ pip install -r requirements.txt
 ```
 
 Then open your browser to:
-- **TravelPilot Website UI:** `http://127.0.0.1:8000`
+- **Laya Website UI:** `http://127.0.0.1:8000`
 - **Interactive Swagger API Docs:** `http://127.0.0.1:8000/docs`
 - **Health Check:** `http://127.0.0.1:8000/api/health`
 
@@ -135,5 +136,69 @@ npx.cmd --yes @modelcontextprotocol/inspector ".\.venv\Scripts\python.exe" main.
 
 ## MongoDB Collections (Auto-Initialized)
 
-On startup, TravelPilot creates and indexes these collections in `travelpilot`:
+On startup, Laya creates and indexes these collections in `laya`:
 `users`, `sessions`, `user_preferences`, `hotel_searches`, `place_searches`, `trips`, `itineraries`, and `bookings`.
+
+## Transport Fare Search
+
+## Local Voice Assistant (Free Model)
+
+Laya sends recognized voice transcripts to a local Ollama model for intent
+understanding. No hosted AI API key is required. Install [Ollama for Windows](https://ollama.com/download), then open a separate
+PowerShell window and run:
+
+```powershell
+ollama run qwen3:4b
+```
+
+The first run downloads the model (about 2.5 GB). Keep Ollama running while Laya
+is open. The backend uses `http://127.0.0.1:11434` and `qwen3:4b` by default; override
+these with `LOCAL_AI_URL` and `LOCAL_AI_MODEL` in `.env` if needed. In the browser, use
+Chrome or Edge, tap the center microphone, and allow microphone access. Voice replies
+use the browser's built-in speech synthesis. Fare searches still depend on configured
+fare data providers, and the app will not book tickets or hotels.
+
+The authenticated website includes a **Fare Search** page and the REST endpoint
+`POST /api/fares/search`. Provide `origin`, `destination`, `travel_date` (`YYYY-MM-DD`),
+and `mode` (`flights`, `buses`, `trains`, or `all`). Browser location is requested only
+after you sign in so the home screen can show local time and weather; the browser asks
+permission first. The one-time position is reverse-geocoded with OpenStreetMap
+Nominatim to a nearby city and is not stored. Fare Search also has a separate **Use my
+current location** action, and its displayed city can be edited before searching.
+
+Flights use the documented Amadeus Airport & City Search and Flight Offers APIs when
+`AMADEUS_CLIENT_ID` and `AMADEUS_CLIENT_SECRET` are configured. Set those credentials
+in `.env` (the existing `AMADEUS_BASE_URL` defaults to Amadeus test environment).
+Amadeus test-environment offers are labeled **estimated** because they are test data;
+production live fare coverage requires an eligible production Amadeus account and
+`AMADEUS_BASE_URL=https://api.amadeus.com`.
+For Indian trains, create a key through the [RailCore developer portal](https://railcore.tech/developers/irctc-api) and set `RAILCORE_API_KEY` in `.env`. RailCore provides documented
+station lookup and route fare APIs; its free plan has usage limits and you must obtain
+your own key from its developer portal. RailCore is an independent provider, not
+affiliated with IRCTC or Indian Railways, and states that reservation fare data is
+aggregated from external sources and is not authoritative. Confirm details through
+official railway channels. Search results include train, station, schedule, class,
+fare, source, and retrieval time. No ticket is booked, sold, or reserved.
+Free and Starter keys use the API key alone. Growth, Scale, and Enterprise keys require
+their separately issued HMAC signing secret; set it as `RAILCORE_HMAC_SECRET`. The
+backend signs requests and never sends that secret to the browser. A 401/403 response
+in Fare Search explains whether to check the key, signature, plan, or API scopes.
+
+Bus fares remain unavailable because no provider integration is configured. The API
+and UI explain missing providers and never return invented fares. When offers from
+multiple modes are returned, Laya picks a **best balanced option** using a
+transparent 60% fare / 40% duration score, converting currencies with the existing FX
+service when needed. It only compares modes with provider results, so it reports an
+incomplete comparison while bus fares are unavailable; it will not call one mode the
+overall best in that case.
+
+The guide also includes curated local transit systems and regional dishes for major
+Indian cities, such as Mysore pak in Mysuru. These are city-level tips, not live route,
+service, restaurant, or opening-hour data. It links out to map searches for current
+local transit. When a configured restaurant source supplies ratings, chat can surface
+its highest-rated nearby result; otherwise it identifies restaurant listings without
+claiming one is the best. The guide uses existing itinerary and weather data for day
+and time-of-day suggestions. It does not train or fine-tune a language model.
+
+Fare availability depends on provider access, route, and date; this feature does not
+cache or invent fares.

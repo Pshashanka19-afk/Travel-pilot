@@ -1,0 +1,1355 @@
+"""AI Tourist Guide concierge service for Laya.
+
+Transforms simple Place + Dates & Budget inputs and long conversational prompts
+into real-time, venue-grounded tourist guide briefings, day-by-day plans,
+weather & packing advice, and interactive follow-up guidance.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from datetime import date, timedelta
+from typing import Any
+
+from pymongo.database import Database
+
+from laya.db.operations import (
+    create_trip,
+    get_trip,
+    get_trip_itinerary,
+    save_trip_itinerary,
+    update_trip,
+)
+from laya.models import GeoLocation, ItineraryItem
+from laya.services.currency import (
+    convert_amount,
+    currency_symbol,
+    get_live_exchange_rates,
+    normalize_currency,
+)
+from laya.services.hotel_search import search_hotels_service
+from laya.services.places import (
+    search_restaurants_service,
+    search_visiting_places_service,
+)
+from laya.services.providers.open_travel import (
+    extract_location_candidates,
+    geocode_destination,
+)
+from laya.services.weather import get_weather_forecast_service
+from laya.services.india_city_guide import get_india_city_guide
+
+logger = logging.getLogger(__name__)
+
+_INTEREST_KEYWORDS: dict[str, str] = {
+    "beach": "beach",
+    "beaches": "beach",
+    "coast": "beach",
+    "ocean": "beach",
+    "sea": "beach",
+    "fort": "fort",
+    "forts": "fort",
+    "castle": "castle",
+    "palace": "palace",
+    "museum": "museum",
+    "museums": "museum",
+    "art": "museum",
+    "gallery": "museum",
+    "temple": "temple",
+    "temples": "temple",
+    "church": "church",
+    "churches": "church",
+    "heritage": "monument",
+    "historic": "monument",
+    "history": "monument",
+    "monument": "monument",
+    "park": "park",
+    "parks": "park",
+    "garden": "garden",
+    "gardens": "garden",
+    "nature": "park",
+    "jungle": "park",
+    "forest": "park",
+    "waterfall": "waterfall",
+    "waterfalls": "waterfall",
+    "lake": "lake",
+    "viewpoint": "viewpoint",
+    "sunset": "viewpoint",
+    "sunrise": "viewpoint",
+    "hill": "viewpoint",
+    "mountain": "viewpoint",
+    "market": "market",
+    "markets": "market",
+    "shopping": "market",
+    "bazaar": "market",
+    "wildlife": "zoo",
+    "safari": "park",
+}
+
+_CUISINE_KEYWORDS: list[str] = [
+    "seafood",
+    "vegetarian",
+    "vegan",
+    "indian",
+    "south indian",
+    "north indian",
+    "italian",
+    "japanese",
+    "sushi",
+    "thai",
+    "chinese",
+    "mexican",
+    "french",
+    "mediterranean",
+    "cafe",
+    "coffee",
+    "bakery",
+    "street food",
+    "bbq",
+    "grill",
+]
+
+_HOTEL_TYPE_KEYWORDS: list[str] = [
+    "resort",
+    "boutique",
+    "luxury",
+    "budget",
+    "hostel",
+    "apartment",
+    "business",
+]
+
+
+def _clip(text: Any, limit: int) -> str | None:
+    if text is None:
+        return None
+    s = str(text).strip()
+    if not s:
+        return None
+    return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
+
+
+def _extract_preferences_from_text(text: str) -> dict[str, Any]:
+    """Parse interests, cuisine, hotel style, and exclusions from freeform user text."""
+    lower = text.lower()
+
+    # Detect excluded terms like "skip museums" or "no beaches"
+    excluded: set[str] = set()
+    for m in re.finditer(r"(?:skip|avoid|no|without|don'?t\s+want)\s+([a-z\s]{3,30})", lower):
+        chunk = m.group(1)
+        for kw, cat in _INTEREST_KEYWORDS.items():
+            if kw in chunk:
+                excluded.add(cat)
+
+    categories: list[str] = []
+    for kw, cat in _INTEREST_KEYWORDS.items():
+        if re.search(rf"\b{re.escape(kw)}\b", lower) and cat not in excluded:
+            if cat not in categories:
+                categories.append(cat)
+
+    cuisine: str | None = None
+    for c in _CUISINE_KEYWORDS:
+        if re.search(rf"\b{re.escape(c)}\b", lower):
+            cuisine = c
+            break
+
+    hotel_type: str | None = None
+    for ht in _HOTEL_TYPE_KEYWORDS:
+        if re.search(rf"\b{re.escape(ht)}\b", lower):
+            hotel_type = ht
+            break
+
+    return {
+        "categories": categories,
+        "excluded_categories": list(excluded),
+        "cuisine": cuisine,
+        "hotel_type": hotel_type,
+    }
+
+
+def _compute_budget_breakdown(
+    total_budget: float,
+    days: int,
+    *,
+    currency: str = "USD",
+) -> dict[str, Any]:
+    curr = normalize_currency(currency)
+    sym = currency_symbol(curr)
+    nights = max(1, days - 1) if days > 1 else 1
+    stay_total = round(total_budget * 0.45, 2)
+    food_total = round(total_budget * 0.25, 2)
+    activity_total = round(total_budget - stay_total - food_total, 2)
+    decimals = 0 if curr in {"JPY", "KRW", "INR"} else 2
+    return {
+        "currency": curr,
+        "currency_symbol": sym,
+        "total_budget": round(total_budget, decimals),
+        "days": days,
+        "nights": nights,
+        "stay_total": round(stay_total, decimals),
+        "nightly_stay_budget": round(stay_total / nights, decimals),
+        "food_total": round(food_total, decimals),
+        "daily_food_budget": round(food_total / days, decimals),
+        "activity_total": round(activity_total, decimals),
+        "daily_activity_budget": round(activity_total / days, decimals),
+    }
+
+
+def _fmt_money(amount: float, currency: str) -> str:
+    curr = normalize_currency(currency)
+    sym = currency_symbol(curr)
+    if curr in {"JPY", "KRW", "INR"} or amount >= 100:
+        return f"{sym}{amount:,.0f}"
+    return f"{sym}{amount:,.2f}"
+
+
+_LOCAL_CITY_GREETINGS: list[tuple[tuple[str, ...], dict[str, str]]] = [
+    (
+        ("chennai", "madras", "tamil nadu", "pondicherry", "puducherry", "madurai", "ooty", "kodaikanal", "coimbatore"),
+        {
+            "greeting": "Vanakkam",
+            "male": "Vanakkam machi! 🙏 Have a great time in {place} — Marina breeze & hot filter kaapi await!",
+            "female": "Vanakkam! 🙏 Have a great time in {place} — temple vibes, beaches & filter kaapi await!",
+            "neutral": "Vanakkam! 🙏 Have a great time in {place} — coastal breezes & filter kaapi await!",
+        },
+    ),
+    (
+        ("mumbai", "bombay", "pune", "lonavala", "mahabaleshwar", "nashik", "maharashtra"),
+        {
+            "greeting": "Kya bhidu",
+            "male": "Kya bhidu! 🌊 Aamchi {place} calling — full bole toh mazaa aayega!",
+            "female": "Heyy, welcome to {place}! 🌊 Full bole toh mazaa aayega — Marine Drive vibes await!",
+            "neutral": "Kya bhidu! 🌊 Welcome to {place} — full energetic vibes & iconic street food await!",
+        },
+    ),
+    (
+        ("bangalore", "bengaluru"),
+        {
+            "greeting": "Namaskara macha",
+            "male": "Namaskara macha! ☕ Namma Bengaluru vibes — epic weather, filter coffee & chill scenes!",
+            "female": "Namaskara! ☕ Welcome to Namma Bengaluru — dreamy weather, cozy cafes & garden chills!",
+            "neutral": "Namaskara macha! ☕ Welcome to Namma Bengaluru — filter coffee & garden city vibes!",
+        },
+    ),
+    (
+        ("mysore", "mysuru", "coorg", "kodagu", "nandi hills", "chikkaballapur", "hampi", "mangalore", "udupi", "karnataka"),
+        {
+            "greeting": "Namaskara",
+            "male": "Namaskara macha! 👑 Royal {place} vibes — get ready for an unforgettable Karnataka trip!",
+            "female": "Namaskara! 👑 Royal {place} awaits — timeless beauty & unforgettable memories ahead!",
+            "neutral": "Namaskara! 👑 Welcome to royal {place} — heritage & scenic views await!",
+        },
+    ),
+    (
+        ("goa", "panaji", "calangute", "anjuna", "palolem", "baga"),
+        {
+            "greeting": "Mog asundi",
+            "male": "Susegad vibes only, bro! 🌴 Mog asundi — welcome to {place}!",
+            "female": "Susegad vibes only! 🌴 Mog asundi — golden beaches & sunset magic await in {place}!",
+            "neutral": "Susegad vibes only! 🌴 Mog asundi — welcome to {place}!",
+        },
+    ),
+    (
+        ("hyderabad", "secunderabad", "telangana"),
+        {
+            "greeting": "Adaab miya",
+            "male": "Adaab miya! 🍛 Kya bolte — Charminar, Irani chai & legendary biryani await in {place}!",
+            "female": "Adaab! 🍛 Royal {place} awaits — pearls, Charminar & legendary biryani vibes!",
+            "neutral": "Adaab! 🍛 Welcome to {place} — Charminar & legendary flavors await!",
+        },
+    ),
+    (
+        ("kolkata", "calcutta", "darjeeling", "west bengal"),
+        {
+            "greeting": "Nomoshkar bondhu",
+            "male": "Nomoshkar bondhu! 🚋 City of Joy magic, trams & mishti doi await in {place}!",
+            "female": "Nomoshkar! 🚋 Welcome to {place} — soulful culture, trams & sweet moments await!",
+            "neutral": "Nomoshkar bondhu! 🚋 Welcome to {place} — timeless culture & flavors await!",
+        },
+    ),
+    (
+        ("delhi", "new delhi", "gurgaon", "noida"),
+        {
+            "greeting": "Oye Dilliwale",
+            "male": "Oye bhai, kya haal hai! 🔥 Dilli dilwalon ki — heritage & legendary street food await in {place}!",
+            "female": "Heyy! 🔥 Dilli dilwalon ki — iconic monuments, markets & mouthwatering food await in {place}!",
+            "neutral": "Namaste! 🔥 Welcome to {place} — grand heritage & unforgettable street food await!",
+        },
+    ),
+    (
+        ("jaipur", "udaipur", "jodhpur", "jaisalmer", "rajasthan"),
+        {
+            "greeting": "Khamma Ghani",
+            "male": "Khamma Ghani! 🏰 Padharo mhare des — royal forts & desert charm await in {place}!",
+            "female": "Khamma Ghani! 🏰 Padharo mhare des — dreamy palaces & royal colors await in {place}!",
+            "neutral": "Khamma Ghani! 🏰 Padharo mhare des — welcome to royal {place}!",
+        },
+    ),
+    (
+        ("kerala", "munnar", "kochi", "cochin", "alleppey", "alappuzha", "wayanad", "trivandrum", "kovalam"),
+        {
+            "greeting": "Namaskaram",
+            "male": "Namaskaram chetta! 🌿 Welcome to God's Own Country — misty hills & backwaters in {place}!",
+            "female": "Namaskaram! 🌿 Welcome to God's Own Country — serene mist & emerald landscapes in {place}!",
+            "neutral": "Namaskaram! 🌿 Welcome to {place} in God's Own Country!",
+        },
+    ),
+    (
+        ("amritsar", "chandigarh", "punjab", "ludhiana"),
+        {
+            "greeting": "Sat Sri Akal",
+            "male": "Sat Sri Akal paaji! 🌾 Full vibrant energy & amazing food await in {place}!",
+            "female": "Sat Sri Akal! 🌾 Warm hospitality & delicious flavors await in {place}!",
+            "neutral": "Sat Sri Akal! 🌾 Welcome to vibrant {place}!",
+        },
+    ),
+    (
+        ("ahmedabad", "surat", "vadodara", "gujarat", "kutch"),
+        {
+            "greeting": "Kem cho",
+            "male": "Kem cho, majama! ✨ Vibrant heritage & late-night food await in {place}!",
+            "female": "Kem cho! ✨ Colorful culture & warm hospitality await in {place}!",
+            "neutral": "Kem cho! ✨ Majama — welcome to {place}!",
+        },
+    ),
+    (
+        ("varanasi", "lucknow", "agra", "ayodhya", "rishikesh", "haridwar", "shimla", "manali"),
+        {
+            "greeting": "Namaste",
+            "male": "Namaste! ✨ Timeless charm & unforgettable views await in {place}!",
+            "female": "Namaste! ✨ Serene beauty & timeless magic await in {place}!",
+            "neutral": "Namaste! ✨ Welcome to {place}!",
+        },
+    ),
+    (
+        ("paris", "france", "nice", "lyon"),
+        {
+            "greeting": "Bonjour",
+            "male": "Bonjour mon ami! 🥐 C'est magnifique — welcome to {place}!",
+            "female": "Bonjour ma belle! 🥐 C'est magnifique — dreamy streets & cafes await in {place}!",
+            "neutral": "Bonjour! 🥐 C'est magnifique — welcome to {place}!",
+        },
+    ),
+    (
+        ("tokyo", "kyoto", "osaka", "japan"),
+        {
+            "greeting": "Konnichiwa",
+            "male": "Konnichiwa! 🗼 Sugoi adventure ahead in {place}!",
+            "female": "Konnichiwa! 🌸 Kawaii cafes, temples & magic await in {place}!",
+            "neutral": "Konnichiwa! 🗼 Welcome to {place}!",
+        },
+    ),
+    (
+        ("london", "uk", "manchester", "edinburgh"),
+        {
+            "greeting": "Cheers mate",
+            "male": "Cheers mate! 🎡 Have a proper brilliant time in {place}!",
+            "female": "Hello lovely! 🎡 Have a brilliant time exploring {place}!",
+            "neutral": "Cheers! 🎡 Have a brilliant time in {place}!",
+        },
+    ),
+    (
+        ("dubai", "abu dhabi", "uae"),
+        {
+            "greeting": "Marhaba",
+            "male": "Marhaba habibi! ✨ Yalla — skyline & desert thrills await in {place}!",
+            "female": "Marhaba! ✨ Yalla — dazzling skylines & luxury magic await in {place}!",
+            "neutral": "Marhaba! ✨ Yalla — welcome to {place}!",
+        },
+    ),
+    (
+        ("bangkok", "phuket", "chiang mai", "thailand", "krabi"),
+        {
+            "greeting": "Sawasdee",
+            "male": "Sawasdee krap! 🌺 Sabai sabai island & street-food vibes in {place}!",
+            "female": "Sawasdee ka! 🌺 Sabai sabai beauty & night markets await in {place}!",
+            "neutral": "Sawasdee! 🌺 Sabai sabai vibes await in {place}!",
+        },
+    ),
+    (
+        ("singapore",),
+        {
+            "greeting": "Welcome lah",
+            "male": "Shiok lah! 🦁 Get ready for epic hawker food & skyline views in {place}!",
+            "female": "Shiok lah! 🦁 Lush gardens, cafes & sparkling skylines await in {place}!",
+            "neutral": "Shiok lah! 🦁 Welcome to {place}!",
+        },
+    ),
+    (
+        ("rome", "milan", "venice", "florence", "italy"),
+        {
+            "greeting": "Ciao",
+            "male": "Ciao amico! 🍕 La dolce vita awaits in {place}!",
+            "female": "Ciao bella! 🍕 La dolce vita & timeless romance await in {place}!",
+            "neutral": "Ciao! 🍕 La dolce vita awaits in {place}!",
+        },
+    ),
+    (
+        ("barcelona", "madrid", "spain"),
+        {
+            "greeting": "Hola",
+            "male": "Hola amigo! 💃 Vamos — sunshine & tapas await in {place}!",
+            "female": "Hola! 💃 Vamos — golden plazas, art & tapas await in {place}!",
+            "neutral": "Hola! 💃 Vamos — welcome to {place}!",
+        },
+    ),
+    (
+        ("seoul", "busan", "korea"),
+        {
+            "greeting": "Annyeonghaseyo",
+            "male": "Annyeonghaseyo! ✨ Daebak street food & night vibes await in {place}!",
+            "female": "Annyeonghaseyo! ✨ Aesthetic cafes & daebak memories await in {place}!",
+            "neutral": "Annyeonghaseyo! ✨ Daebak adventures await in {place}!",
+        },
+    ),
+]
+
+
+def get_local_destination_greeting(
+    destination: str,
+    *,
+    gender: str = "neutral",
+) -> str:
+    """Return a warm regional greeting / local slang customized for the destination."""
+    clean_dest = destination.strip() or "your destination"
+    short_city = clean_dest.split(",")[0].strip()
+    lower = clean_dest.lower()
+    g = gender if gender in {"male", "female"} else "neutral"
+
+    for keywords, templates in _LOCAL_CITY_GREETINGS:
+        if any(kw in lower for kw in keywords):
+            return templates[g].format(place=short_city)
+    return f"Have an amazing time exploring {short_city}! ✨"
+
+
+def _persona_strings(gender: str | None, user_name: str | None) -> dict[str, str]:
+    g = (gender or "neutral").strip().lower()
+    first = user_name.strip().split()[0] if user_name and user_name.strip() else ""
+    name_comma = f" {first}" if first else ""
+
+    if g == "male":
+        return {
+            "salutation": f"Yoo man{name_comma}",
+            "call_short": f"bro{name_comma}" if first else "bro",
+            "plan_open": f"Yoo man{name_comma}! 🔥 Oh, **{{dest}}**?! Better choice — you seriously have great taste! Pack your bags!",
+            "chat_open": f"Yoo man{name_comma}! 💪 Love the energy — for **{{dest}}**:",
+            "chat_vibe": "Say less, bro! 🙌",
+            "reassure": f"No stress at all{name_comma} — I'm right here with you, we'll nail every detail step by step.",
+            "thanks": f"Anytime{name_comma}! 🔥 You've got elite travel taste — tell me whatever else you wanna explore!",
+        }
+    if g == "female":
+        return {
+            "salutation": f"Heyy beauty{name_comma}",
+            "call_short": f"beauty{name_comma}" if first else "beauty",
+            "plan_open": f"Heyy beauty{name_comma}! ✨ Omg **{{dest}}**?! Better choice — you seriously have such amazing taste! 💖",
+            "chat_open": f"Heyy beauty{name_comma}! 💕 Always such good taste — for **{{dest}}**:",
+            "chat_vibe": "Omg yes, I love that vibe! ✨",
+            "reassure": f"Aww don't worry at all{name_comma} — I've got you, we'll make this effortless and magical!",
+            "thanks": f"You're so welcome, beauty{name_comma}! 💖 What else should we dream up together?",
+        }
+    return {
+        "salutation": f"Hey{name_comma}",
+        "call_short": first or "friend",
+        "plan_open": f"Hey{name_comma}! ✨ Oh, **{{dest}}**?! Better choice — you have amazing taste! Get ready for an unforgettable trip!",
+        "chat_open": f"Hey{name_comma}! 🌟 Great taste — for **{{dest}}**:",
+        "chat_vibe": "Love that energy! 🌟",
+        "reassure": f"No worries at all{name_comma} — I've got your back and we'll plan every detail smoothly!",
+        "thanks": f"Anytime{name_comma}! 🌟 Tell me what else you'd like to customize or explore!",
+    }
+
+
+def _build_weather_advice(weather_days: list[dict[str, Any]], destination: str) -> str:
+    if not weather_days:
+        return (
+            f"Live weather wasn't available for {destination} right now, so pack versatile layers "
+            "and check conditions before heading out each morning!"
+        )
+    temps_max = [d["temp_max_c"] for d in weather_days if d.get("temp_max_c") is not None]
+    temps_min = [d["temp_min_c"] for d in weather_days if d.get("temp_min_c") is not None]
+    rain_probs = [
+        d["precipitation_probability_max"]
+        for d in weather_days
+        if d.get("precipitation_probability_max") is not None
+    ]
+    avg_high = round(sum(temps_max) / len(temps_max), 1) if temps_max else None
+    avg_low = round(sum(temps_min) / len(temps_min), 1) if temps_min else None
+    peak_rain = max(rain_probs) if rain_probs else 0
+
+    parts: list[str] = []
+    if avg_high is not None and avg_low is not None:
+        parts.append(f"Expect around {avg_low}°C to {avg_high}°C.")
+        if avg_high >= 30:
+            parts.append("Sunny & warm vibes ☀️ — hit outdoor spots early or around golden hour, and definitely keep water & sunscreen handy!")
+        elif avg_high <= 15:
+            parts.append("Crisp, cool air ahead 🧥 — bring a cozy jacket and comfy walking layers for breezy mornings and nights!")
+        else:
+            parts.append("Gorgeously pleasant walking weather 🌤️ — light breathable layers will feel great all day!")
+    if peak_rain >= 45:
+        parts.append(f"Heads up: rain probability hits {peak_rain}% 🌧️, so toss in a compact umbrella and keep cozy indoor cafes on standby!")
+    elif peak_rain > 0:
+        parts.append(f"Just a tiny {peak_rain}% rain chance — awesome conditions to roam freely!")
+    return " ".join(parts)
+
+
+def _format_stop_tip(item: dict[str, Any], slot: str, destination: str) -> str:
+    details = item.get("details") or {}
+    notes = (item.get("notes") or "").strip()
+    hours = details.get("opening_hours")
+    cat = (details.get("category") or item.get("item_type") or "spot").replace("_", " ")
+
+    if item.get("item_type") == "hotel":
+        return f"Drop your bags and recharge at {item['title']} — your home base in {destination}! Double-check check-in times and local transit."
+    if item.get("item_type") == "restaurant":
+        cuisine = details.get("cuisine")
+        prefix = f"By evening you'll be hungry — go treat yourself to {cuisine} food at {item['title']}!" if cuisine else f"Head over to {item['title']} in the evening, unwind, and soak up the local flavors!"
+        extra = f" Hours: {hours}." if hours else ""
+        return f"{prefix}{extra}"
+
+    if slot == "morning":
+        intro = f"Kick off your morning at {item['title']} ({cat})! Trust me, getting there early beats the crowds and the morning light is magic."
+    else:
+        intro = f"Next, go explore {item['title']} ({cat}) — take your time wandering around and soaking in the atmosphere!"
+    if notes and not notes.lower().startswith("category:"):
+        intro += f" {notes}"
+    if hours:
+        intro += f" Open: {hours}."
+    return intro
+
+
+def _synthesize_days_guide(
+    *,
+    destination: str,
+    itinerary: dict[str, Any],
+    weather_days: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    by_day: dict[int, list[dict[str, Any]]] = {}
+    for item in itinerary.get("items") or []:
+        dnum = int(item.get("day_number") or 1)
+        by_day.setdefault(dnum, []).append(item)
+
+    wx_by_date = {str(w.get("date")): w for w in weather_days if w.get("date")}
+    days_out: list[dict[str, Any]] = []
+
+    for day_num in sorted(by_day.keys()):
+        day_items = by_day[day_num]
+        day_date = next((it.get("date") for it in day_items if it.get("date")), None)
+        wx = wx_by_date.get(str(day_date)) if day_date else (
+            weather_days[day_num - 1] if day_num - 1 < len(weather_days) else None
+        )
+        wx_str = (
+            f"{wx.get('weather_summary', 'Forecast')} · {wx.get('temp_min_c', '--')}°–{wx.get('temp_max_c', '--')}°C"
+            if wx
+            else "Check local weather before heading out"
+        )
+        place_names = [it["title"] for it in day_items if it.get("item_type") == "place"]
+        headline = (
+            f"Day {day_num} · {' & '.join(place_names[:2])}"
+            if place_names
+            else f"Day {day_num} in {destination}"
+        )
+
+        stops: list[dict[str, Any]] = []
+        for it in day_items:
+            details = it.get("details") or {}
+            stops.append(
+                {
+                    "time_slot": it.get("time_slot", "flexible"),
+                    "item_type": it.get("item_type", "place"),
+                    "title": it.get("title"),
+                    "address": it.get("location") or details.get("address") or destination,
+                    "guide_tip": _format_stop_tip(it, str(it.get("time_slot", "")), destination),
+                    "latitude": details.get("latitude"),
+                    "longitude": details.get("longitude"),
+                    "wikipedia_url": details.get("wikipedia_url"),
+                    "opening_hours": details.get("opening_hours"),
+                    "rating": details.get("rating"),
+                    "review_count": details.get("review_count"),
+                    "source": details.get("source"),
+                }
+            )
+
+        days_out.append(
+            {
+                "day_number": day_num,
+                "date": day_date,
+                "headline": headline,
+                "weather_summary": wx_str,
+                "stops": stops,
+            }
+        )
+
+    return days_out
+
+
+async def _gather_places_for_guide(
+    destination: str,
+    *,
+    categories: list[str],
+    excluded: list[str],
+    limit: int,
+    user_id: str,
+    geo: GeoLocation | None = None,
+    db: Database[Any] | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Fetch places matching requested categories, falling back to broad attractions."""
+    collected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    source_used = "openstreetmap"
+
+    cats_to_query: list[str | None] = list(categories[:3]) if categories else [None]
+    if None not in cats_to_query:
+        cats_to_query.append(None)
+
+    for cat in cats_to_query:
+        if len(collected) >= limit:
+            break
+        try:
+            res = await search_visiting_places_service(
+                destination,
+                category=cat,
+                limit=min(25, max(8, limit)),
+                user_id=user_id,
+                persist_search=False,
+                geo=geo,
+                db=db,
+            )
+            source_used = str(res.get("source") or source_used)
+            for p in res.get("places") or []:
+                name = str(p.get("name") or "").strip()
+                p_cat = str(p.get("category") or "").lower()
+                if not name or name.lower() in seen:
+                    continue
+                if any(ex in p_cat for ex in excluded):
+                    continue
+                seen.add(name.lower())
+                collected.append(p)
+                if len(collected) >= limit:
+                    break
+        except Exception as exc:
+            logger.warning("Place search skipped (%s): %s", cat, exc)
+
+    return collected, source_used
+
+
+def _build_guide_summary_message(
+    *,
+    destination: str,
+    breakdown: dict[str, Any],
+    weather_advice: str,
+    selected_hotel: dict[str, Any] | None,
+    days_guide: list[dict[str, Any]],
+    detected_interests: list[str],
+    gender: str = "neutral",
+    user_name: str | None = None,
+) -> str:
+    persona = _persona_strings(gender, user_name)
+    opener = persona["plan_open"].format(dest=destination)
+    local_wish = get_local_destination_greeting(destination, gender=gender)
+    curr = breakdown.get("currency", "USD")
+    interest_line = (
+        f" I leaned right into your vibe for {', '.join(detected_interests)}."
+        if detected_interests
+        else ""
+    )
+    stay_line = (
+        f" Check out **{selected_hotel['name']}** as a sweet home base near your {_fmt_money(breakdown['nightly_stay_budget'], curr)}/night stay target!"
+        if selected_hotel
+        else ""
+    )
+    day_count = len(days_guide)
+    day_word = "day" if day_count == 1 else "days"
+    return (
+        f"{opener}\n"
+        f"*{local_wish}*\n\n"
+        f"I mapped out a **{breakdown['days']}-day** plan ({day_count} curated {day_word}) around your "
+        f"**{_fmt_money(breakdown['total_budget'], curr)}** budget ({curr}) — roughly **{_fmt_money(breakdown['nightly_stay_budget'], curr)}/night** for stays, "
+        f"**{_fmt_money(breakdown['daily_food_budget'], curr)}/day** for good food, and **{_fmt_money(breakdown['daily_activity_budget'], curr)}/day** for exploring."
+        f"{interest_line}{stay_line}\n\n"
+        f"**Weather & Packing Vibe:** {weather_advice}\n\n"
+        f"Talk to me anytime, {persona['call_short']}! Tell me what feels right, what you want to skip, or what kind of food/spots you're craving — let's discuss it!"
+    )
+
+
+async def plan_guided_trip_service(
+    *,
+    place_query: str,
+    start_date_str: str,
+    end_date_str: str,
+    total_budget: float,
+    currency: str = "USD",
+    travellers: int = 2,
+    travelling_with: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    bounding_box: list[float] | None = None,
+    resolved_label: str | None = None,
+    user_id: str = "traveler",
+    user_name: str | None = None,
+    gender: str = "neutral",
+    db: Database[Any] | None = None,
+) -> dict[str, Any]:
+    """Run the full 2-step AI Tourist Guide planner and save trip + itinerary in MongoDB."""
+    clean_query = place_query.strip()
+    if not clean_query:
+        raise ValueError("Please tell me where you want to plan your trip.")
+
+    curr = normalize_currency(currency)
+    start_dt = date.fromisoformat(start_date_str.strip())
+    end_dt = date.fromisoformat(end_date_str.strip())
+    if end_dt < start_dt:
+        raise ValueError("End date must be on or after start date.")
+
+    raw_days = (end_dt - start_dt).days + 1
+    num_days = min(14, max(1, raw_days))
+    breakdown = _compute_budget_breakdown(float(total_budget), raw_days, currency=curr)
+    parsed = _extract_preferences_from_text(clean_query)
+
+    # Fetch live FX rates relative to USD for real multi-currency conversion
+    try:
+        fx_data = await get_live_exchange_rates("USD")
+    except Exception:
+        fx_data = {"base": "USD", "rates": {"USD": 1.0}, "source": "fallback"}
+    usd_rates = fx_data.get("rates") or {"USD": 1.0}
+    nightly_budget_usd = max(
+        15.0,
+        convert_amount(
+            breakdown["nightly_stay_budget"],
+            from_currency=curr,
+            to_currency="USD",
+            rates_from_base=usd_rates,
+            base_currency="USD",
+        ),
+    )
+
+    # Lock onto exact user-selected coordinates if provided (prevents Nandi Hills Kenya vs India mismatch!)
+    if latitude is not None and longitude is not None:
+        label = (resolved_label or clean_query).strip()
+        short_dest = label.split(",")[0].strip() if "," in label else label[:60]
+        geo = GeoLocation(
+            query=short_dest,
+            display_name=label[:280],
+            latitude=float(latitude),
+            longitude=float(longitude),
+            bounding_box=bounding_box if bounding_box and len(bounding_box) == 4 else None,
+            source="user_selected",
+        )
+        display_dest = label
+    else:
+        geo = await geocode_destination(clean_query)
+        short_dest = geo.query if len(geo.query) <= 60 else (extract_location_candidates(clean_query)[0] if extract_location_candidates(clean_query) else geo.display_name)
+        display_dest = geo.display_name if len(geo.display_name) <= 120 else short_dest
+
+    trip = create_trip(
+        user_id=user_id,
+        destination=short_dest,
+        start_date=start_dt,
+        end_date=end_dt,
+        number_of_travellers=travellers,
+        travelling_with=travelling_with,
+        total_budget=total_budget,
+        currency=curr,
+        db=db,
+    )
+
+    async def _safe_hotels() -> dict[str, Any]:
+        try:
+            return await search_hotels_service(
+                location=short_dest,
+                budget=nightly_budget_usd,
+                guest_count=travellers,
+                hotel_type=parsed["hotel_type"],
+                user_id=user_id,
+                persist_search=True,
+                limit=6,
+                geo=geo,
+                db=db,
+            )
+        except Exception as exc:
+            logger.warning("Hotel lookup failed in guide planner: %s", exc)
+            return {"hotels": [], "source": "unavailable"}
+
+    async def _safe_restaurants() -> list[dict[str, Any]]:
+        try:
+            res = await search_restaurants_service(
+                short_dest,
+                cuisine=parsed["cuisine"],
+                limit=min(18, num_days + 4),
+                user_id=user_id,
+                persist_search=True,
+                geo=geo,
+                db=db,
+            )
+            return list(res.get("restaurants") or [])
+        except Exception as exc:
+            logger.warning("Restaurant lookup failed in guide planner: %s", exc)
+            return []
+
+    async def _safe_weather() -> dict[str, Any]:
+        try:
+            return await get_weather_forecast_service(
+                short_dest,
+                start_date=start_dt.isoformat(),
+                end_date=end_dt.isoformat(),
+                geo=geo,
+            )
+        except Exception as exc:
+            logger.warning("Weather lookup failed in guide planner: %s", exc)
+            return {"days": []}
+
+    hotels_res, (places, _places_src), restaurants, weather_obj = await asyncio.gather(
+        _safe_hotels(),
+        _gather_places_for_guide(
+            short_dest,
+            categories=parsed["categories"],
+            excluded=parsed["excluded_categories"],
+            limit=min(25, num_days * 2 + 4),
+            user_id=user_id,
+            geo=geo,
+            db=db,
+        ),
+        _safe_restaurants(),
+        _safe_weather(),
+    )
+
+    hotels = list(hotels_res.get("hotels") or [])
+    selected_hotel = hotels[0] if hotels else None
+    weather_days = list(weather_obj.get("days") or [])
+
+    items: list[ItineraryItem] = []
+    if selected_hotel:
+        items.append(
+            ItineraryItem(
+                day_number=1,
+                date=start_dt.isoformat(),
+                time_slot="stay",
+                item_type="hotel",
+                title=_clip(selected_hotel["name"], 450) or "Recommended Stay",
+                location=_clip(selected_hotel.get("address") or display_dest, 1500),
+                notes=_clip(f"Suggested base stay ({selected_hotel.get('source', 'live')})", 1500),
+                details=selected_hotel,
+            )
+        )
+
+    p_idx = 0
+    r_idx = 0
+    for day_offset in range(num_days):
+        day_num = day_offset + 1
+        curr_date = (start_dt + timedelta(days=day_offset)).isoformat()
+        for slot in ("morning", "afternoon"):
+            if p_idx < len(places):
+                pl = places[p_idx]
+                p_idx += 1
+                items.append(
+                    ItineraryItem(
+                        day_number=day_num,
+                        date=curr_date,
+                        time_slot=slot,
+                        item_type="place",
+                        title=_clip(pl["name"], 450) or "Local Landmark",
+                        location=_clip(pl.get("address") or display_dest, 1500),
+                        notes=_clip(
+                            pl.get("description") or f"Category: {pl.get('category', 'attraction')}",
+                            3500,
+                        ),
+                        details=pl,
+                    )
+                )
+        if r_idx < len(restaurants):
+            rest = restaurants[r_idx]
+            r_idx += 1
+            items.append(
+                ItineraryItem(
+                    day_number=day_num,
+                    date=curr_date,
+                    time_slot="evening",
+                    item_type="restaurant",
+                    title=_clip(rest["name"], 450) or "Local Restaurant",
+                    location=_clip(rest.get("address") or display_dest, 1500),
+                    notes=_clip(
+                        f"Cuisine: {rest['cuisine']}" if rest.get("cuisine") else "Local dining",
+                        1500,
+                    ),
+                    details=rest,
+                )
+            )
+
+    itinerary = save_trip_itinerary(
+        trip_id=str(trip["trip_id"]),
+        user_id=user_id,
+        destination=short_dest,
+        start_date=start_dt.isoformat(),
+        end_date=end_dt.isoformat(),
+        selected_hotel=selected_hotel,
+        items=items,
+        weather_summary=weather_days,
+        db=db,
+    )
+
+    weather_advice = _build_weather_advice(weather_days, short_dest)
+    days_guide = _synthesize_days_guide(
+        destination=short_dest,
+        itinerary=itinerary,
+        weather_days=weather_days,
+    )
+    guide_message = _build_guide_summary_message(
+        destination=display_dest,
+        breakdown=breakdown,
+        weather_advice=weather_advice,
+        selected_hotel=selected_hotel,
+        days_guide=days_guide,
+        detected_interests=parsed["categories"],
+        gender=gender,
+        user_name=user_name,
+    )
+    india_city_guide = get_india_city_guide(short_dest)
+    if india_city_guide:
+        dishes = ", ".join(india_city_guide["foods"])
+        transit_modes = ", ".join(india_city_guide["transit"])
+        guide_message += f"\n\n**Local food to try in {india_city_guide['city']}:** {dishes}."
+        guide_message += f"\n**Getting around:** {transit_modes}. Check current routes and service status before setting out."
+
+    return {
+        "trip": trip,
+        "resolved_destination": display_dest,
+        "short_destination": short_dest,
+        "local_greeting": get_local_destination_greeting(short_dest, gender=gender),
+        "budget_breakdown": breakdown,
+        "exchange_rates": usd_rates,
+        "fx_source": fx_data.get("source", "live"),
+        "weather": weather_obj,
+        "weather_advice": weather_advice,
+        "hotels": hotels,
+        "itinerary": itinerary,
+        "days_guide": days_guide,
+        "guide_message": guide_message,
+        "india_city_guide": india_city_guide,
+        "suggested_prompts": [
+            f"Focus on hidden gems & outdoor spots in {short_dest}",
+            f"Recommend top local food & cafes in {short_dest}",
+            "What should I pack for this weather?",
+            "Show budget-friendly stays and tips to save money",
+        ],
+    }
+
+
+async def chat_with_guide_service(
+    *,
+    message: str,
+    trip_id: str | None = None,
+    destination: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    total_budget: float | None = None,
+    currency: str | None = None,
+    user_id: str = "traveler",
+    user_name: str | None = None,
+    gender: str = "neutral",
+    db: Database[Any] | None = None,
+) -> dict[str, Any]:
+    """Handle rich conversational follow-up instructions (including 200-8000+ char prompts)."""
+    clean_msg = message.strip()
+    if not clean_msg:
+        raise ValueError("Message cannot be empty.")
+
+    persona = _persona_strings(gender, user_name)
+    trip = get_trip(trip_id, user_id=user_id, db=db) if trip_id else None
+    itinerary = get_trip_itinerary(trip_id, user_id=user_id, db=db) if trip_id else None
+
+    active_dest = (
+        (trip.get("destination") if trip else None)
+        or (destination.strip() if destination and destination.strip() else None)
+        or "Goa"
+    )
+    active_currency = normalize_currency(currency or (trip.get("currency") if trip else "USD"))
+    active_budget = float(total_budget or (trip.get("total_budget") if trip else 1200.0))
+    active_start = start_date or (trip.get("start_date") if trip else None)
+    active_end = end_date or (trip.get("end_date") if trip else None)
+
+    # Check if the user asked to switch destination explicitly
+    switch_match = re.search(
+        r"(?:switch|change|instead|plan\s+(?:a|my)?\s*trip)\s+(?:to|for)\s+([A-Za-z][A-Za-z\s,]{1,60})",
+        clean_msg,
+        flags=re.IGNORECASE,
+    )
+    if switch_match:
+        active_dest = switch_match.group(1).strip(" .,!?")
+        if trip:
+            trip = update_trip(trip["trip_id"], destination=active_dest, user_id=user_id, db=db)
+
+    # Check if user updated budget in message
+    budget_match = re.search(r"(?:budget|spend|under)\s*(?:of|to|is|=)?\s*\$?\s*(\d{2,7})", clean_msg, flags=re.IGNORECASE)
+    if budget_match:
+        new_b = float(budget_match.group(1))
+        if new_b > 0:
+            active_budget = new_b
+            if trip:
+                trip = update_trip(trip["trip_id"], total_budget=active_budget, user_id=user_id, db=db)
+
+    parsed = _extract_preferences_from_text(clean_msg)
+    lower = clean_msg.lower()
+
+    wants_food = any(
+        w in lower
+        for w in ("food", "eat", "restaurant", "dining", "dinner", "lunch", "breakfast", "cafe", "coffee", "veg", "seafood", "cuisine")
+    ) or bool(parsed["cuisine"])
+    wants_hotels = any(
+        w in lower
+        for w in ("hotel", "stay", "resort", "hostel", "accommodation", "room", "lodge", "cheaper stay", "budget stay")
+    ) or bool(parsed["hotel_type"])
+    wants_weather = any(
+        w in lower
+        for w in ("weather", "rain", "temperature", "pack", "clothes", "wear", "forecast", "climate")
+    )
+    wants_transit = any(w in lower for w in ("local bus", "metro", "public transport", "get around", "getting around", "transit", "local train", "city bus"))
+    wants_rebuild = any(
+        w in lower
+        for w in ("rebuild", "update itinerary", "regenerate", "customize", "focus on", "skip ", "replace", "instead of", "swap", "change plan")
+    ) or bool(switch_match) or bool(budget_match)
+    wants_places = any(
+        w in lower
+        for w in ("place", "visit", "see", "do", "attraction", "spot", "hidden gem", "guide", "day ", "itinerary", "tour", "explore")
+    ) or bool(parsed["categories"])
+    is_greeting = bool(
+        re.search(r"\b(hi|hello|hey|yoo|yo|howdy|sup|discuss|chat|talk)\b", lower)
+    ) and not (wants_food or wants_hotels or wants_weather or wants_places or wants_rebuild)
+    is_thanks = any(w in lower for w in ("thank", "thanks", "thx", "appreciate", "awesome", "love it", "amazing"))
+    is_nervous = any(w in lower for w in ("nervous", "worried", "confused", "scared", "first time", "solo", "overwhelmed", "help me"))
+    if not (wants_food or wants_hotels or wants_weather or wants_places or wants_transit or wants_rebuild or is_greeting or is_thanks or is_nervous):
+        wants_places = True
+
+    days = 3
+    if active_start and active_end:
+        try:
+            days = max(1, (date.fromisoformat(active_end) - date.fromisoformat(active_start)).days + 1)
+        except ValueError:
+            days = 3
+    breakdown = _compute_budget_breakdown(active_budget, days, currency=active_currency)
+
+    reply_sections: list[str] = []
+    cards: dict[str, list[dict[str, Any]]] = {"places": [], "restaurants": [], "hotels": []}
+    india_city_guide = get_india_city_guide(active_dest)
+    weather_obj: dict[str, Any] | None = None
+    updated_days_guide: list[dict[str, Any]] | None = None
+
+    if wants_weather:
+        try:
+            weather_obj = await get_weather_forecast_service(
+                active_dest,
+                start_date=active_start,
+                end_date=active_end,
+            )
+            advice = _build_weather_advice(list(weather_obj.get("days") or []), active_dest)
+            reply_sections.append(f"**Weather & Packing for {active_dest}:** {advice}")
+        except Exception as exc:
+            logger.warning("Weather chat lookup failed: %s", exc)
+
+    if wants_places or wants_rebuild:
+        places, _ = await _gather_places_for_guide(
+            active_dest,
+            categories=parsed["categories"],
+            excluded=parsed["excluded_categories"],
+            limit=12,
+            user_id=user_id,
+            db=db,
+        )
+        cards["places"] = places[:6]
+        if places:
+            focus_note = (
+                f" tailored for **{', '.join(parsed['categories'])}**"
+                if parsed["categories"]
+                else ""
+            )
+            bullets = []
+            for p in places[:5]:
+                desc = f" — {_clip(p.get('description'), 140)}" if p.get("description") else f" ({p.get('category', 'attraction')})"
+                bullets.append(f"• **{p['name']}**{desc}")
+            reply_sections.append(
+                f"**Where to Go in {active_dest}**{focus_note}:\n" + "\n".join(bullets)
+            )
+
+    if wants_food or wants_rebuild:
+        if india_city_guide:
+            reply_sections.append(f"**Local dishes to try in {india_city_guide['city']}:** " + ", ".join(india_city_guide["foods"]) + ".")
+        try:
+            rest_res = await search_restaurants_service(
+                active_dest,
+                cuisine=parsed["cuisine"],
+                limit=8,
+                user_id=user_id,
+                persist_search=False,
+                db=db,
+            )
+            restaurants = list(rest_res.get("restaurants") or [])
+            restaurants.sort(key=lambda item: (item.get("rating") is not None, float(item.get("rating") or 0)), reverse=True)
+            rated = sorted((r for r in restaurants if r.get("rating") is not None),
+                           key=lambda r: float(r.get("rating") or 0), reverse=True)
+            if rated:
+                top = rated[0]
+                reply_sections.append(f"**Top-rated nearby pick from {top.get('source', 'the configured places provider')}:** {top['name']} ({float(top['rating']):.1f}/5). Ratings are provider-supplied; check recent reviews and opening hours before you go.")
+            elif restaurants:
+                reply_sections.append("I found nearby restaurant listings, but this source did not provide ratings, so I can’t honestly call one the best.")
+            cards["restaurants"] = restaurants[:6]
+            if restaurants:
+                c_label = f" ({parsed['cuisine']})" if parsed["cuisine"] else ""
+                bullets = [
+                    f"• **{r['name']}** — {r.get('cuisine') or r.get('category', 'dining')}"
+                    + (f" ({r['address']})" if r.get("address") else "")
+                    for r in restaurants[:5]
+                ]
+                reply_sections.append(
+                    f"**Food & Dining Picks{c_label}** (~{_fmt_money(breakdown['daily_food_budget'], active_currency)}/day budget):\n"
+                    + "\n".join(bullets)
+                )
+        except Exception as exc:
+            logger.warning("Restaurant chat lookup failed: %s", exc)
+
+    if wants_transit:
+        if india_city_guide:
+            reply_sections.append(f"**Getting around {india_city_guide['city']}:** " + ", ".join(india_city_guide["transit"]) + ". Check the linked local transit/maps sources for current routes and service updates.")
+        else:
+            reply_sections.append(f"I don’t have a verified local transit guide for {active_dest} yet. Check the city’s transit operator for current routes and service updates.")
+
+    if wants_hotels or wants_rebuild:
+        try:
+            h_res = await search_hotels_service(
+                location=active_dest,
+                budget=breakdown["nightly_stay_budget"],
+                guest_count=int(trip["number_of_travellers"]) if trip else 2,
+                hotel_type=parsed["hotel_type"],
+                user_id=user_id,
+                persist_search=False,
+                limit=6,
+                db=db,
+            )
+            hotels = list(h_res.get("hotels") or [])
+            cards["hotels"] = hotels[:5]
+            if hotels:
+                bullets = []
+                for h in hotels[:4]:
+                    price = f" · ${h['price_per_night']:.0f}/night" if h.get("price_per_night") else ""
+                    bullets.append(f"• **{h['name']}** ({h.get('hotel_type', 'hotel')}{price})")
+                reply_sections.append(
+                    f"**Recommended Stays** (target ~{_fmt_money(breakdown['nightly_stay_budget'], active_currency)}/night):\n"
+                    + "\n".join(bullets)
+                )
+        except Exception as exc:
+            logger.warning("Hotel chat lookup failed: %s", exc)
+
+    # Rebuild persisted itinerary if user requested customization or switched destination/budget
+    if trip and wants_rebuild:
+        start_dt = date.fromisoformat(str(trip["start_date"]))
+        end_dt = date.fromisoformat(str(trip["end_date"]))
+        num_days = min(14, max(1, (end_dt - start_dt).days + 1))
+
+        places_pool = cards["places"]
+        if len(places_pool) < num_days * 2:
+            more_places, _ = await _gather_places_for_guide(
+                active_dest,
+                categories=parsed["categories"],
+                excluded=parsed["excluded_categories"],
+                limit=min(25, num_days * 2 + 4),
+                user_id=user_id,
+                db=db,
+            )
+            places_pool = more_places
+
+        rest_pool = cards["restaurants"]
+        if len(rest_pool) < num_days:
+            try:
+                rr = await search_restaurants_service(
+                    active_dest,
+                    cuisine=parsed["cuisine"],
+                    limit=min(15, num_days + 3),
+                    user_id=user_id,
+                    persist_search=False,
+                    db=db,
+                )
+                rest_pool = list(rr.get("restaurants") or [])
+            except Exception:
+                pass
+
+        selected_hotel = cards["hotels"][0] if cards["hotels"] else (itinerary.get("selected_hotel") if itinerary else None)
+        wx_days = list((weather_obj or {}).get("days") or (itinerary.get("weather_summary") if itinerary else []) or [])
+
+        new_items: list[ItineraryItem] = []
+        if selected_hotel:
+            new_items.append(
+                ItineraryItem(
+                    day_number=1,
+                    date=start_dt.isoformat(),
+                    time_slot="stay",
+                    item_type="hotel",
+                    title=_clip(selected_hotel["name"], 450) or "Recommended Stay",
+                    location=_clip(selected_hotel.get("address") or active_dest, 1500),
+                    notes="Updated stay recommendation",
+                    details=selected_hotel,
+                )
+            )
+        p_idx = 0
+        r_idx = 0
+        for day_offset in range(num_days):
+            day_num = day_offset + 1
+            curr_date = (start_dt + timedelta(days=day_offset)).isoformat()
+            for slot in ("morning", "afternoon"):
+                if p_idx < len(places_pool):
+                    pl = places_pool[p_idx]
+                    p_idx += 1
+                    new_items.append(
+                        ItineraryItem(
+                            day_number=day_num,
+                            date=curr_date,
+                            time_slot=slot,
+                            item_type="place",
+                            title=_clip(pl["name"], 450) or "Local Landmark",
+                            location=_clip(pl.get("address") or active_dest, 1500),
+                            notes=_clip(pl.get("description") or f"Category: {pl.get('category', 'attraction')}", 3500),
+                            details=pl,
+                        )
+                    )
+            if r_idx < len(rest_pool):
+                rest = rest_pool[r_idx]
+                r_idx += 1
+                new_items.append(
+                    ItineraryItem(
+                        day_number=day_num,
+                        date=curr_date,
+                        time_slot="evening",
+                        item_type="restaurant",
+                        title=_clip(rest["name"], 450) or "Local Restaurant",
+                        location=_clip(rest.get("address") or active_dest, 1500),
+                        notes=_clip(f"Cuisine: {rest['cuisine']}" if rest.get("cuisine") else "Local dining", 1500),
+                        details=rest,
+                    )
+                )
+
+        itinerary = save_trip_itinerary(
+            trip_id=str(trip["trip_id"]),
+            user_id=user_id,
+            destination=active_dest,
+            start_date=str(trip["start_date"]),
+            end_date=str(trip["end_date"]),
+            selected_hotel=selected_hotel,
+            items=new_items,
+            weather_summary=wx_days,
+            db=db,
+        )
+        updated_days_guide = _synthesize_days_guide(
+            destination=active_dest,
+            itinerary=itinerary,
+            weather_days=wx_days,
+        )
+        reply_sections.append(f"✨ **Done!** I just refreshed and saved your day-by-day itinerary above — go check it out, {persona['call_short']}!")
+
+    if is_nervous:
+        reply_sections.insert(0, persona["reassure"])
+    elif is_thanks:
+        reply_sections.insert(0, persona["thanks"])
+    elif is_greeting:
+        local_wish = get_local_destination_greeting(active_dest, gender=gender)
+        reply_sections.insert(
+            0,
+            f"{persona['salutation']}! 😊 {local_wish}\n\n"
+            f"So hyped to plan **{active_dest}** with you — let's discuss it! "
+            "Are you in the mood for hidden local gems, chill beaches/parks, epic food spots, or a full budget breakdown?",
+        )
+    elif reply_sections:
+        intro = (
+            f"{persona['chat_vibe']} " if parsed["categories"] or parsed["cuisine"] else ""
+        ) + persona["chat_open"].format(dest=active_dest)
+        reply_sections.insert(0, intro)
+    else:
+        reply_sections.append(
+            f"{persona['salutation']}! 😊 I'm right here as your guide for **{active_dest}**! "
+            "Tell me what kind of vibe you're feeling — beaches, forts, street food, cozy stays, or packing tips — let's talk it through!"
+        )
+
+    return {
+        "destination": active_dest,
+        "reply": "\n\n".join(reply_sections),
+        "cards": cards,
+        "india_city_guide": india_city_guide,
+        "weather": weather_obj,
+        "budget_breakdown": breakdown,
+        "trip": trip,
+        "itinerary": itinerary,
+        "days_guide": updated_days_guide,
+        "suggested_prompts": [
+            f"Best sunset & scenic spots in {active_dest}",
+            f"Top local cafes & street food in {active_dest}",
+            f"How do I get around {active_dest} by local bus or metro?",
+            "Customize my itinerary to skip museums and focus on nature",
+        ],
+    }
+
+
+async def load_saved_trip_guide_service(
+    trip_id: str,
+    *,
+    user_id: str | None = None,
+    user_name: str | None = None,
+    gender: str = "neutral",
+    db: Database[Any] | None = None,
+) -> dict[str, Any]:
+    """Load an existing saved trip + itinerary into the AI Tourist Guide workspace."""
+    from laya.db.connection import RecordNotFoundError
+    from laya.services.itinerary import build_trip_itinerary_service
+
+    trip = get_trip(trip_id, user_id=user_id, db=db)
+    if trip is None:
+        raise RecordNotFoundError(f"Trip '{trip_id}' was not found.")
+
+    itinerary = get_trip_itinerary(trip_id, user_id=user_id, db=db)
+    if itinerary is None:
+        itinerary = await build_trip_itinerary_service(trip_id, user_id=user_id, db=db)
+
+    start_dt = date.fromisoformat(str(trip["start_date"]))
+    end_dt = date.fromisoformat(str(trip["end_date"]))
+    raw_days = max(1, (end_dt - start_dt).days + 1)
+    trip_curr = normalize_currency(str(trip.get("currency") or "USD"))
+    breakdown = _compute_budget_breakdown(float(trip["total_budget"]), raw_days, currency=trip_curr)
+    try:
+        fx_data = await get_live_exchange_rates("USD")
+    except Exception:
+        fx_data = {"rates": {"USD": 1.0}, "source": "fallback"}
+    dest = str(trip["destination"])
+    weather_days = list(itinerary.get("weather_summary") or [])
+    weather_advice = _build_weather_advice(weather_days, dest)
+    days_guide = _synthesize_days_guide(
+        destination=dest,
+        itinerary=itinerary,
+        weather_days=weather_days,
+    )
+    selected_hotel = itinerary.get("selected_hotel")
+    guide_message = _build_guide_summary_message(
+        destination=dest,
+        breakdown=breakdown,
+        weather_advice=weather_advice,
+        selected_hotel=selected_hotel,
+        days_guide=days_guide,
+        detected_interests=[],
+        gender=gender,
+        user_name=user_name,
+    )
+    india_city_guide = get_india_city_guide(dest)
+    return {
+        "trip": trip,
+        "resolved_destination": dest,
+        "short_destination": dest,
+        "budget_breakdown": breakdown,
+        "exchange_rates": fx_data.get("rates") or {"USD": 1.0},
+        "fx_source": fx_data.get("source", "live"),
+        "weather": {"location": dest, "days": weather_days, "source": "open_meteo"},
+        "weather_advice": weather_advice,
+        "hotels": [selected_hotel] if selected_hotel else [],
+        "itinerary": itinerary,
+        "days_guide": days_guide,
+        "guide_message": guide_message,
+        "india_city_guide": india_city_guide,
+        "suggested_prompts": [
+            f"Focus on hidden gems & outdoor spots in {dest}",
+            f"Recommend top local food & cafes in {dest}",
+            "What should I pack for this weather?",
+        ],
+    }

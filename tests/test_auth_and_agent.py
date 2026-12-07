@@ -1,4 +1,4 @@
-"""Tests for TravelPilot authentication, long-string support (>200 chars), and AI Tourist Guide."""
+"""Tests for Laya authentication, long-string support (>200 chars), and AI Tourist Guide."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import MockDatabase
-from travelpilot.api.app import create_app
-from travelpilot.models import (
+from laya.api.app import create_app
+from laya.models import (
     GeoLocation,
     HotelResult,
     PlaceResult,
@@ -15,7 +15,7 @@ from travelpilot.models import (
     WeatherDay,
     WeatherForecast,
 )
-from travelpilot.services.providers.open_travel import (
+from laya.services.providers.open_travel import (
     _is_generic_venue_name,
     extract_location_candidates,
 )
@@ -23,9 +23,9 @@ from travelpilot.services.providers.open_travel import (
 
 @pytest.fixture
 def client(mock_db: MockDatabase, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    monkeypatch.setattr("travelpilot.api.app.connect_database", lambda: mock_db)
-    monkeypatch.setattr("travelpilot.api.app.close_database", lambda: None)
-    monkeypatch.setattr("travelpilot.api.routes.health.get_database", lambda: mock_db)
+    monkeypatch.setattr("laya.api.app.connect_database", lambda: mock_db)
+    monkeypatch.setattr("laya.api.app.close_database", lambda: None)
+    monkeypatch.setattr("laya.api.routes.health.get_database", lambda: mock_db)
     monkeypatch.setattr(mock_db, "command", lambda name: {"ok": 1}, raising=False)
 
     app = create_app()
@@ -186,14 +186,14 @@ def test_agent_plan_and_chat_with_over_200_char_inputs(
     monkeypatch.delenv("GOOGLE_PLACES_API_KEY", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_ID", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_SECRET", raising=False)
-    monkeypatch.setattr("travelpilot.services.guide_agent.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.hotel_search.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.hotel_search.fetch_osm_hotels", fake_osm_hotels)
-    monkeypatch.setattr("travelpilot.services.places.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.places.fetch_osm_visiting_places", fake_osm_places)
-    monkeypatch.setattr("travelpilot.services.places.fetch_osm_restaurants", fake_osm_rest)
-    monkeypatch.setattr("travelpilot.services.weather.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.weather.fetch_open_weather", fake_weather)
+    monkeypatch.setattr("laya.services.guide_agent.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.hotel_search.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.hotel_search.fetch_osm_hotels", fake_osm_hotels)
+    monkeypatch.setattr("laya.services.places.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.places.fetch_osm_visiting_places", fake_osm_places)
+    monkeypatch.setattr("laya.services.places.fetch_osm_restaurants", fake_osm_rest)
+    monkeypatch.setattr("laya.services.weather.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.weather.fetch_open_weather", fake_weather)
 
     reg = client.post(
         "/api/auth/register",
@@ -275,8 +275,8 @@ def test_internal_name_gender_inference_and_regional_slang(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from travelpilot.services.auth import infer_gender_from_name
-    from travelpilot.services.guide_agent import get_local_destination_greeting
+    from laya.services.auth import infer_gender_from_name
+    from laya.services.guide_agent import get_local_destination_greeting
 
     assert infer_gender_from_name("P Shashanka") == "male"
     assert infer_gender_from_name("Ananya Sharma") == "female"
@@ -307,10 +307,10 @@ def test_internal_name_gender_inference_and_regional_slang(
     monkeypatch.delenv("GOOGLE_PLACES_API_KEY", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_ID", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_SECRET", raising=False)
-    monkeypatch.setattr("travelpilot.services.hotel_search.fetch_osm_hotels", fake_osm_hotels)
-    monkeypatch.setattr("travelpilot.services.places.fetch_osm_visiting_places", fake_osm_places)
-    monkeypatch.setattr("travelpilot.services.places.fetch_osm_restaurants", fake_osm_rest)
-    monkeypatch.setattr("travelpilot.services.weather.fetch_open_weather", fake_weather)
+    monkeypatch.setattr("laya.services.hotel_search.fetch_osm_hotels", fake_osm_hotels)
+    monkeypatch.setattr("laya.services.places.fetch_osm_visiting_places", fake_osm_places)
+    monkeypatch.setattr("laya.services.places.fetch_osm_restaurants", fake_osm_rest)
+    monkeypatch.setattr("laya.services.weather.fetch_open_weather", fake_weather)
 
     # Register male name without passing gender -> inferred internally
     reg_m = client.post(
@@ -387,8 +387,8 @@ def test_currency_rates_and_place_suggest_endpoints(
             }
         ]
 
-    monkeypatch.setattr("travelpilot.api.routes.discovery.get_live_exchange_rates", fake_rates)
-    monkeypatch.setattr("travelpilot.api.routes.discovery.suggest_destinations", fake_suggest)
+    monkeypatch.setattr("laya.api.routes.discovery.get_live_exchange_rates", fake_rates)
+    monkeypatch.setattr("laya.api.routes.discovery.suggest_destinations", fake_suggest)
 
     fx_res = client.get("/api/currency/rates?base=USD")
     assert fx_res.status_code == 200

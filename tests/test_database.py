@@ -7,8 +7,8 @@ from pydantic import ValidationError
 from pymongo.errors import PyMongoError
 
 from tests.conftest import MockAdmin, MockDatabase, MockMongoClient
-from travelpilot.config import DatabaseConfig
-from travelpilot.db import (
+from laya.config import DatabaseConfig
+from laya.db import (
     COLLECTIONS,
     DatabaseConnectionError,
     DatabaseOperationError,
@@ -28,14 +28,14 @@ from travelpilot.db import (
     save_user_preferences,
     update_trip,
 )
-from travelpilot.models import BookingDocument
+from laya.models import BookingDocument
 
 
 def test_connect_and_close_database_creates_indexes() -> None:
     close_database()
     cfg = DatabaseConfig(
         mongodb_uri="mongodb+srv://user1:pass1@cluster0.mock.mongodb.net/",
-        database_name="travelpilot",
+        database_name="laya",
     )
     created_clients: list[MockMongoClient] = []
 
@@ -62,7 +62,7 @@ def test_connect_database_masks_credentials_on_failure() -> None:
     close_database()
     cfg = DatabaseConfig(
         mongodb_uri="mongodb+srv://user:secretpass@cluster0.example.mongodb.net/",
-        database_name="travelpilot",
+        database_name="laya",
     )
 
     def failing_factory(uri: str, **kwargs):

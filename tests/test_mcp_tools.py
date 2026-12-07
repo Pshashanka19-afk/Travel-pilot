@@ -1,4 +1,4 @@
-"""End-to-end tests for TravelPilot MCP Server tools using mocked MongoDB."""
+"""End-to-end tests for Laya MCP Server tools using mocked MongoDB."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import json
 from typing import Any
 
 from tests.conftest import MockDatabase
-from travelpilot.db import DatabaseOperationError
-from travelpilot.server import mcp
+from laya.db import DatabaseOperationError
+from laya.server import mcp
 
 
 def _extract_payload(call_result: Any) -> dict[str, Any]:
@@ -141,7 +141,7 @@ def test_mcp_tool_returns_safe_error_when_database_fails(monkeypatch) -> None:
             "Failed on mongodb+srv://user:supersecret@cluster0.mongodb.net"
         )
 
-    monkeypatch.setattr("travelpilot.server.db_get_user_preferences", raise_db_err)
+    monkeypatch.setattr("laya.server.db_get_user_preferences", raise_db_err)
 
     res = _extract_payload(
         asyncio.run(mcp.call_tool("get_preferences", {"user_id": "u1"}))

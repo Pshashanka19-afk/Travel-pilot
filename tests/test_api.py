@@ -1,4 +1,4 @@
-"""Automated API tests for the TravelPilot FastAPI Backend."""
+"""Automated API tests for the Laya FastAPI Backend."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import MockDatabase
-from travelpilot.api.app import create_app
-from travelpilot.db.connection import DatabaseOperationError
-from travelpilot.models import (
+from laya.api.app import create_app
+from laya.db.connection import DatabaseOperationError
+from laya.models import (
     GeoLocation,
     HotelResult,
     PlaceResult,
@@ -21,9 +21,9 @@ from travelpilot.models import (
 @pytest.fixture
 def api_client(mock_db: MockDatabase, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """Provide a FastAPI TestClient wired to `MockDatabase` without live Atlas calls."""
-    monkeypatch.setattr("travelpilot.api.app.connect_database", lambda: mock_db)
-    monkeypatch.setattr("travelpilot.api.app.close_database", lambda: None)
-    monkeypatch.setattr("travelpilot.api.routes.health.get_database", lambda: mock_db)
+    monkeypatch.setattr("laya.api.app.connect_database", lambda: mock_db)
+    monkeypatch.setattr("laya.api.app.close_database", lambda: None)
+    monkeypatch.setattr("laya.api.routes.health.get_database", lambda: mock_db)
 
     # Give MockDatabase a `.command("ping")` method for `/api/health`
     monkeypatch.setattr(mock_db, "command", lambda name: {"ok": 1}, raising=False)
@@ -36,7 +36,7 @@ def api_client(mock_db: MockDatabase, monkeypatch: pytest.MonkeyPatch) -> TestCl
 def test_root_and_health_endpoints(api_client: TestClient) -> None:
     page_res = api_client.get("/")
     assert page_res.status_code == 200
-    assert "TravelPilot" in page_res.text
+    assert "Laya" in page_res.text
     assert "intro3d.js" in page_res.text
 
     static_three = api_client.get("/static/vendor/three.min.js")
@@ -141,11 +141,11 @@ def test_discovery_weather_and_recommendations_endpoints(
     monkeypatch.delenv("GOOGLE_PLACES_API_KEY", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_ID", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_SECRET", raising=False)
-    monkeypatch.setattr("travelpilot.services.places.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.places.fetch_osm_visiting_places", fake_places)
-    monkeypatch.setattr("travelpilot.services.places.fetch_osm_restaurants", fake_rest)
-    monkeypatch.setattr("travelpilot.services.weather.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.weather.fetch_open_weather", fake_weather)
+    monkeypatch.setattr("laya.services.places.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.places.fetch_osm_visiting_places", fake_places)
+    monkeypatch.setattr("laya.services.places.fetch_osm_restaurants", fake_rest)
+    monkeypatch.setattr("laya.services.weather.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.weather.fetch_open_weather", fake_weather)
 
     api_client.put(
         "/api/preferences",
@@ -244,13 +244,13 @@ def test_trips_and_itinerary_endpoints(
     monkeypatch.delenv("GOOGLE_PLACES_API_KEY", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_ID", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_SECRET", raising=False)
-    monkeypatch.setattr("travelpilot.services.hotel_search.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.hotel_search.fetch_osm_hotels", fake_osm_hotels)
-    monkeypatch.setattr("travelpilot.services.places.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.places.fetch_osm_visiting_places", fake_osm_places)
-    monkeypatch.setattr("travelpilot.services.places.fetch_osm_restaurants", fake_osm_rest)
-    monkeypatch.setattr("travelpilot.services.weather.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.weather.fetch_open_weather", fake_weather)
+    monkeypatch.setattr("laya.services.hotel_search.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.hotel_search.fetch_osm_hotels", fake_osm_hotels)
+    monkeypatch.setattr("laya.services.places.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.places.fetch_osm_visiting_places", fake_osm_places)
+    monkeypatch.setattr("laya.services.places.fetch_osm_restaurants", fake_osm_rest)
+    monkeypatch.setattr("laya.services.weather.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.weather.fetch_open_weather", fake_weather)
 
     create_res = api_client.post(
         "/api/trips",
@@ -313,7 +313,7 @@ def test_api_redacts_credentials_on_database_error(
             "Failure on mongodb+srv://admin:ultraSecretPass@cluster0.mongodb.net"
         )
 
-    monkeypatch.setattr("travelpilot.api.routes.preferences.get_user_preferences", boom)
+    monkeypatch.setattr("laya.api.routes.preferences.get_user_preferences", boom)
 
     res = api_client.get("/api/preferences/user_1")
     assert res.status_code == 500

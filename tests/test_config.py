@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from travelpilot.config import (
+from laya.config import (
     ConfigurationError,
     DatabaseConfig,
     get_database_config,
@@ -25,7 +25,7 @@ def test_redact_mongodb_uri_masks_credentials() -> None:
 def test_database_config_repr_never_exposes_password() -> None:
     cfg = DatabaseConfig(
         mongodb_uri="mongodb+srv://dbuser:topsecret99@cluster0.example.mongodb.net/",
-        database_name="travelpilot",
+        database_name="laya",
     )
     rendered = repr(cfg)
     assert "topsecret99" not in rendered
@@ -40,12 +40,12 @@ def test_get_database_config_reads_env_file(tmp_path: Path, monkeypatch: pytest.
     env_file = tmp_path / ".env"
     env_file.write_text(
         "MONGODB_URI=mongodb+srv://u1:p1@cluster0.test.mongodb.net/\n"
-        "MONGODB_DATABASE=travelpilot_test\n",
+        "MONGODB_DATABASE=laya_test\n",
         encoding="utf-8",
     )
 
     cfg = get_database_config(env_file=env_file)
-    assert cfg.database_name == "travelpilot_test"
+    assert cfg.database_name == "laya_test"
     assert cfg.safe_uri == "mongodb+srv://***:***@cluster0.test.mongodb.net/"
 
 
@@ -59,7 +59,7 @@ def test_get_database_config_reads_env_file(tmp_path: Path, monkeypatch: pytest.
 )
 def test_invalid_mongodb_uri_raises_configuration_error(bad_uri: str) -> None:
     with pytest.raises(ConfigurationError):
-        DatabaseConfig(mongodb_uri=bad_uri, database_name="travelpilot")
+        DatabaseConfig(mongodb_uri=bad_uri, database_name="laya")
 
 
 def test_missing_env_uri_raises_configuration_error(
@@ -68,7 +68,7 @@ def test_missing_env_uri_raises_configuration_error(
 ) -> None:
     monkeypatch.delenv("MONGODB_URI", raising=False)
     empty_env = tmp_path / ".env"
-    empty_env.write_text("MONGODB_DATABASE=travelpilot\n", encoding="utf-8")
+    empty_env.write_text("MONGODB_DATABASE=laya\n", encoding="utf-8")
 
     with pytest.raises(ConfigurationError, match="MONGODB_URI"):
         get_database_config(env_file=empty_env)

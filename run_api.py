@@ -1,4 +1,4 @@
-"""Entry point for running the TravelPilot FastAPI REST Backend."""
+"""Entry point for running the Laya FastAPI REST Backend."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ def main() -> None:
     host = os.getenv("API_HOST", "127.0.0.1")
     port = int(os.getenv("API_PORT", "8000"))
     reload_enabled = os.getenv("API_RELOAD", "false").lower() == "true"
-    uvicorn.run("travelpilot.api.app:app", host=host, port=port, reload=reload_enabled)
+    uvicorn.run("laya.api.app:app", host=host, port=port, reload=reload_enabled)
 
 
 if __name__ == "__main__":

@@ -9,8 +9,8 @@ from typing import Any
 import pytest
 
 from tests.conftest import MockDatabase
-from travelpilot.db import create_trip
-from travelpilot.models import (
+from laya.db import create_trip
+from laya.models import (
     GeoLocation,
     HotelResult,
     PlaceResult,
@@ -18,9 +18,9 @@ from travelpilot.models import (
     WeatherDay,
     WeatherForecast,
 )
-from travelpilot.server import mcp
-from travelpilot.services.hotel_search import search_hotels_service
-from travelpilot.services.places import (
+from laya.server import mcp
+from laya.services.hotel_search import search_hotels_service
+from laya.services.places import (
     search_restaurants_service,
     search_visiting_places_service,
 )
@@ -39,7 +39,7 @@ def test_hotel_search_uses_osm_live_provider_when_no_api_keys(
     monkeypatch.delenv("GOOGLE_PLACES_API_KEY", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_ID", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_SECRET", raising=False)
-    monkeypatch.delenv("TRAVELPILOT_HOTEL_API_URL", raising=False)
+    monkeypatch.delenv("LAYA_HOTEL_API_URL", raising=False)
 
     geo = GeoLocation(
         query="Goa",
@@ -65,8 +65,8 @@ def test_hotel_search_uses_osm_live_provider_when_no_api_keys(
             )
         ]
 
-    monkeypatch.setattr("travelpilot.services.hotel_search.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.hotel_search.fetch_osm_hotels", fake_osm_hotels)
+    monkeypatch.setattr("laya.services.hotel_search.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.hotel_search.fetch_osm_hotels", fake_osm_hotels)
 
     res = asyncio.run(
         search_hotels_service("Goa", 200.0, 2, user_id="u_osm", db=mock_db)
@@ -83,7 +83,7 @@ def test_hotel_search_prefers_amadeus_when_configured(
 ) -> None:
     monkeypatch.setenv("AMADEUS_CLIENT_ID", "demo_id")
     monkeypatch.setenv("AMADEUS_CLIENT_SECRET", "demo_secret")
-    monkeypatch.delenv("TRAVELPILOT_HOTEL_API_URL", raising=False)
+    monkeypatch.delenv("LAYA_HOTEL_API_URL", raising=False)
 
     geo = GeoLocation(
         query="Paris",
@@ -108,8 +108,8 @@ def test_hotel_search_prefers_amadeus_when_configured(
             )
         ]
 
-    monkeypatch.setattr("travelpilot.services.hotel_search.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.hotel_search.fetch_amadeus_hotels", fake_amadeus)
+    monkeypatch.setattr("laya.services.hotel_search.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.hotel_search.fetch_amadeus_hotels", fake_amadeus)
 
     res = asyncio.run(
         search_hotels_service("Paris", 350.0, 2, user_id="u_ama", db=mock_db)
@@ -150,8 +150,8 @@ def test_places_and_restaurants_prefer_google_places_when_key_set(
             )
         ]
 
-    monkeypatch.setattr("travelpilot.services.places.fetch_google_places", fake_gp_places)
-    monkeypatch.setattr("travelpilot.services.places.fetch_google_restaurants", fake_gp_rest)
+    monkeypatch.setattr("laya.services.places.fetch_google_places", fake_gp_places)
+    monkeypatch.setattr("laya.services.places.fetch_google_restaurants", fake_gp_rest)
 
     places_res = asyncio.run(
         search_visiting_places_service("Goa", user_id="u_gp", db=mock_db)
@@ -225,13 +225,13 @@ def test_mcp_places_restaurants_weather_and_itinerary_tools(
     monkeypatch.delenv("GOOGLE_PLACES_API_KEY", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_ID", raising=False)
     monkeypatch.delenv("AMADEUS_CLIENT_SECRET", raising=False)
-    monkeypatch.setattr("travelpilot.services.hotel_search.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.hotel_search.fetch_osm_hotels", fake_osm_hotels)
-    monkeypatch.setattr("travelpilot.services.places.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.places.fetch_osm_visiting_places", fake_osm_places)
-    monkeypatch.setattr("travelpilot.services.places.fetch_osm_restaurants", fake_osm_rest)
-    monkeypatch.setattr("travelpilot.services.weather.geocode_destination", fake_geo)
-    monkeypatch.setattr("travelpilot.services.weather.fetch_open_weather", fake_weather)
+    monkeypatch.setattr("laya.services.hotel_search.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.hotel_search.fetch_osm_hotels", fake_osm_hotels)
+    monkeypatch.setattr("laya.services.places.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.places.fetch_osm_visiting_places", fake_osm_places)
+    monkeypatch.setattr("laya.services.places.fetch_osm_restaurants", fake_osm_rest)
+    monkeypatch.setattr("laya.services.weather.geocode_destination", fake_geo)
+    monkeypatch.setattr("laya.services.weather.fetch_open_weather", fake_weather)
 
     p_res = _extract_payload(
         asyncio.run(mcp.call_tool("search_visiting_places", {"location": "Goa", "user_id": "user_it"}))
